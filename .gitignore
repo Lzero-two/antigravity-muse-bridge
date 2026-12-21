@@ -1,0 +1,19 @@
+# Local runtime & personal config (never commit)
+config.json
+sidecar.json
+data/
+logs/
+*.log
+*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

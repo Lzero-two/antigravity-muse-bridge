@@ -1,0 +1,9 @@
+{
+  "default_conversation_id": "00000000-0000-0000-0000-000000000000",
+  "allowed_conversations": [
+    "00000000-0000-0000-0000-000000000000"
+  ],
+  "python_executable": "",
+  "data_dir": "",
+  "poll_interval_ms": 500
+}

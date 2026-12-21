@@ -1,0 +1,7 @@
+{
+  "display_name": "Muse Inbox Bridge",
+  "description": "Watch local inbox JSON files and silently deliver messages to whitelisted Antigravity desktop conversations via agentapi, while mirroring replies to outbox.",
+  "command": "python",
+  "args": ["bridge.py"],
+  "restart_policy": "always"
+}
