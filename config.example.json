@@ -1,9 +1,18 @@
 {
+  "default_channel": "main",
   "default_conversation_id": "00000000-0000-0000-0000-000000000000",
   "allowed_conversations": [
     "00000000-0000-0000-0000-000000000000"
   ],
+  "channels": {
+    "main": {
+      "label": "Main Controller",
+      "conversation_id": "00000000-0000-0000-0000-000000000000",
+      "queue_dir": "muse_tasks",
+      "send_script": "send-to-dy.ps1"
+    }
+  },
   "python_executable": "",
   "data_dir": "",
-  "poll_interval_ms": 500
+  "poll_interval_ms": 400
 }

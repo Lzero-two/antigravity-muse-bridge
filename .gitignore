@@ -1,5 +1,6 @@
 # Local runtime & personal config (never commit)
 config.json
+channels.json
 sidecar.json
 data/
 logs/

@@ -1,15 +1,19 @@
-﻿param(
-  [Parameter(Mandatory = $true)]
+﻿[CmdletBinding(PositionalBinding = $false)]
+param(
+  [Parameter(Mandatory = $true, Position = 0)]
   [string]$Text,
   [string]$ConversationId = "",
+  [string]$Channel = "",
   [string]$Model = "",
   [string]$Title = "",
   [bool]$AsUser = $true,
   [int]$WaitSec = 15,
   [switch]$WaitReply,
   [int]$ReplyTimeoutSec = 180,
-  [int]$PollMs = 500,
-  [switch]$IncludeProgress
+  [int]$PollMs = 400,
+  [int]$SettleMs = 0,
+  [switch]$IncludeProgress,
+  [string]$TaskId = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,8 +38,15 @@ function Resolve-PythonExe {
 }
 
 $pythonExe = Resolve-PythonExe
-$waitPy    = Join-Path $scriptDir "wait_reply.py"
+$waitPy = Join-Path $scriptDir "wait_reply.py"
+$hubPy  = Join-Path $scriptDir "muse_hub.py"
 
+if (-not $ConversationId -and $Channel) {
+  $chKey = $Channel.Trim().ToLower()
+  if ($cfg -and $cfg.channels -and ($cfg.channels.PSObject.Properties.Name -contains $chKey)) {
+    $ConversationId = "$($cfg.channels.$chKey.conversation_id)".Trim()
+  }
+}
 if (-not $ConversationId) {
   if ($env:MUSE_BRIDGE_DEFAULT_CONV) {
     $ConversationId = $env:MUSE_BRIDGE_DEFAULT_CONV.Trim()
@@ -43,9 +54,18 @@ if (-not $ConversationId) {
     $ConversationId = "$($cfg.default_conversation_id)".Trim()
   }
 }
-if (-not $ConversationId -or $ConversationId -eq "00000000-0000-0000-0000-000000000000") {
-  Write-Error "未配置目标会话 ID。请传入 -ConversationId 或在 config.json 中填写 default_conversation_id。"
+$ConversationId = $ConversationId.Trim().ToLower()
+if ($ConversationId -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -or $ConversationId -eq "00000000-0000-0000-0000-000000000000") {
+  Write-Error "未配置或非法的目标会话 ID：$ConversationId（提示：除 -Text 外其余参数均必须使用命名参数，例如 -Channel main -TaskId xxx -WaitReply）"
   exit 1
+}
+
+$ackResult = $null
+if ($TaskId -and (Test-Path $hubPy)) {
+  $ackArgs = @("-u", $hubPy, "ack", "--task-id", $TaskId, "--status", "done", "--note", "reported via send-to-dy.ps1")
+  if ($Channel) { $ackArgs += @("--channel", $Channel) }
+  $ackRaw = (& $pythonExe @ackArgs) -join "`n"
+  try { $ackResult = $ackRaw | ConvertFrom-Json } catch { $ackResult = @{ raw = $ackRaw } }
 }
 
 $dataDir = $null
@@ -65,7 +85,6 @@ $done    = Join-Path $dataDir "done"
 $failed  = Join-Path $dataDir "failed"
 New-Item -ItemType Directory -Force -Path $inbox, $done, $failed | Out-Null
 
-# 若启用 -WaitReply，投递前先锁定当前最大 step_index，避免并发竞态漏接极速回复
 $baseline = -1
 if ($WaitReply) {
   $baseOut = & $pythonExe -u $waitPy --conversation-id $ConversationId --print-baseline
@@ -78,7 +97,7 @@ if ($WaitReply) {
 
 $id = [guid]::NewGuid().ToString()
 $payload = [ordered]@{
-  conversation_id = $ConversationId.ToLower()
+  conversation_id = $ConversationId
   text            = $Text
   as_user         = $AsUser
 }
@@ -104,16 +123,33 @@ while ((Get-Date) -lt $deadline) {
     Get-Content -Raw -Encoding UTF8 $failedReceipt
     exit 1
   }
-  Start-Sleep -Milliseconds 300
+  Start-Sleep -Milliseconds 250
 }
 
 if (-not $sendReceipt) {
-  Write-Error "超时（${WaitSec}s）未收到投递回执，任务文件仍位于：$dst（请确认 Antigravity Sidecar muse-inbox 已启用）"
+  Write-Error "超时（${WaitSec}s）未收到投递回执，任务文件仍位于：$dst（请运行 bridge-doctor.ps1 检查状态）"
   exit 2
 }
 
+function Get-AllQueuesBrief {
+  if (-not (Test-Path $hubPy)) { return $null }
+  try {
+    $raw = (& $pythonExe -u $hubPy status) -join "`n"
+    $obj = $raw | ConvertFrom-Json
+    return [ordered]@{
+      unified_hub_online = $obj.summary.unified_hub.online
+      total_pending      = $obj.summary.total_pending
+      total_unread       = $obj.summary.total_unread_replies
+    }
+  } catch { return $null }
+}
+
 if (-not $WaitReply) {
-  $sendReceipt | ConvertTo-Json -Depth 6
+  [ordered]@{
+    send       = $sendReceipt
+    task_ack   = $ackResult
+    all_queues = (Get-AllQueuesBrief)
+  } | ConvertTo-Json -Depth 7
   exit 0
 }
 
@@ -122,7 +158,8 @@ $pyArgs = @(
   "--conversation-id", $ConversationId,
   "--after-step", "$baseline",
   "--timeout-sec", "$ReplyTimeoutSec",
-  "--poll-ms", "$PollMs"
+  "--poll-ms", "$PollMs",
+  "--settle-ms", "$SettleMs"
 )
 if ($IncludeProgress) { $pyArgs += "--include-progress" }
 
@@ -132,10 +169,12 @@ $replyObj = $null
 try { $replyObj = $replyRaw | ConvertFrom-Json } catch { $replyObj = @{ status = "parse_error"; raw = $replyRaw } }
 
 [ordered]@{
-  status   = if ($replyRc -eq 0) { "ok" } else { "reply_timeout" }
-  baseline = $baseline
-  send     = $sendReceipt
-  reply    = $replyObj
+  status     = if ($replyRc -eq 0) { "ok" } else { "reply_timeout" }
+  baseline   = $baseline
+  send       = $sendReceipt
+  task_ack   = $ackResult
+  reply      = $replyObj
+  all_queues = (Get-AllQueuesBrief)
 } | ConvertTo-Json -Depth 8
 
 exit $replyRc

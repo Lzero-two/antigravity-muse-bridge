@@ -1,19 +1,31 @@
-# Antigravity ↔ Muse Bridge（零依赖本机双向静默桥接）
+# Antigravity ↔ Muse Bridge v2.0（零依赖本机双向高可靠桥接）
 
 > **中文文档（当前）** | **[English Documentation](#english-documentation)**
 
-基于 **Google Antigravity Sidecar**（`sidecar.json` + 官方 `agentapi send-message --as-user`）与原子文件队列构建的 **零依赖、零端口、零凭据** 本机双向互通桥接，用于打通 **Antigravity 桌面端会话** 与 **Meta Muse 桌面端** 之间的静默收发消息、同步等回复以及专属浏览器任务派发/唤醒闭环。
+基于 **Google Antigravity Sidecar**（`sidecar.json` + 官方 `agentapi send-message --as-user`）与原子文件队列构建的 **零依赖、零端口、零凭据** 本机双向互通桥接，用于打通 **Antigravity 桌面端（单会话或多项目窗口）** 与 **Meta Muse 桌面端** 之间的静默消息收发、防漏回复读取、统一多频道唤醒与离线强提醒。
 
 ---
 
-## 核心特性
+## v2.0 核心升级与特性
 
-- **零第三方依赖**：纯 Python 3 标准库 + Windows PowerShell，无需 `pip`/`npm` 依赖，无需暴露本地 HTTP/WebSocket/CDP 端口。
-- **严守官方入口与白名单**：只通过 Antigravity 官方 `agentapi send-message --as-user` 静默投递，不碰剪贴板、不抢前台焦点、不探测私有接口；通过 `config.json` 严格限制允许互通的白名单会话 ID。
-- **防竞态同步等回复（`-WaitReply`）**：`send-to-dy.ps1 -WaitReply` 在投递前先锁定会话基线步号（`step_index`），彻底杜绝极速回复丢消息；同时自动回查 `transcript_full.jsonl` 防止超长回复被截断。
-- **聊天通道与任务通道分离（`muse_tasks`）**：
-  - **聊天/汇报通道**（`inbox/` ↔ `outbox/`）：Muse 主动给 Antigravity 发指令并拿完整回复；
-  - **专属任务队列**（`muse_tasks/pending` → `claimed`）：Antigravity 总控主动向后台待命的 Muse 派发浏览器操控等任务单（0.5s 内原子认领唤醒），**不与日常聊天和巡检消息串台**，并支持发送 `stop` 结束待命信号让 Muse 优雅收工。
+- **统一多频道事件枢纽（`wait-muse-hub.ps1` / `muse_hub.py`）**：
+  - 彻底解决多项目窗口队列割裂（挂 A 漏 B/C）及「等任务漏回复 / 等回复漏任务」痛点；
+  - Muse 只需挂 **1 条统一守望命令**，即可同时监听所有已配置频道的任务单与 Antigravity 新聊天回复；
+  - **防双挂互斥（`RC=4 superseded`）**：新实例启动自动顶替僵死旧实例，杜绝多进程抢单；
+  - **单频道 `stop` 不误杀全局**：支持 `--scope channel` 仅暂停单频道，仅 `--scope all` 才全局休眠（`RC=3`）。
+- **持久化已读游标 + 防早退聚合（`read_cursors.json`）**：
+  - 自动记录每个会话的已读 `step_index`：重连时不传 `-AfterStep` 也会从上次已读步接着查，**毫秒级捞回两次调用空窗期内落盘的全部漏网回复**；
+  - 新增 `-SettleMs`（连续回复静默聚合，防只截到一句过渡提示）与 `-SinceLastUser`；
+  - 自动回查 `transcript_full.jsonl` 防止长回复截断，并修复日志压缩/截断后步号未重置的隐藏问题。
+- **高可靠投递守护 + 离线桌面提醒（`bridge.py` v2.0）**：
+  - `config.json` **2 秒自动热加载**，新增或切换频道会话无需重启 Sidecar；
+  - 投递内置 **3 次指数退避重试** 与 **落盘验证**（校验 `transcript.jsonl` 真实写入并记录到回执）；
+  - 租约超时自动回收（`Lease + ACK`）防任务中途掉线失踪；
+  - **离线唤醒看门狗**：当任务在 `pending/` 积压超过 `12s` 且 Muse 未在线监听时，去重触发一次 Windows 托盘气泡轻提醒并写入 `wake_alerts.jsonl`（可通过 `MUSE_DISABLE_TOAST=1` 关闭）。
+- **发信防呆与一键体检（`bridge-doctor.ps1`）**：
+  - PowerShell 脚本采用命名参数锁定（除 `-Text` 外禁止位置参数串位）+ UUID 预校验；
+  - `bridge-doctor.ps1` 1 秒输出 `bridge.py` 存活心跳、全部频道在线状态、待办/在途/未读回复与近期失败回执。
+- **零第三方依赖**：纯 Python 3 标准库 + Windows PowerShell 5.1+（UTF-8 BOM），无需 `pip`/`npm`，不暴露任何本地端口。
 
 ---
 
@@ -22,30 +34,31 @@
 ```mermaid
 flowchart LR
     subgraph Muse["Muse 桌面端"]
-        M1["send-to-dy.ps1 -WaitReply"]
-        M2["wait-muse-task.ps1 后台待命"]
+        M1["send-to-dy.ps1 -WaitReply -TaskId"]
+        M2["wait-muse-hub.ps1 统一多频道守望"]
     end
 
     subgraph Queue["本机原子文件队列（sidecar_data/muse-inbox/data）"]
-        Q1["inbox/*.json"]
-        Q2["outbox/latest.json + events.jsonl"]
-        Q3["muse_tasks/pending -> claimed"]
+        Q1["inbox/*.json -> done / failed"]
+        Q2["outbox/ + read_cursors.json"]
+        Q3["*_tasks/pending -> in_progress -> completed"]
+        Q4["hub.heartbeat.json + bridge.health.json"]
     end
 
-    subgraph AGY["Antigravity 桌面端"]
-        S["bridge.py (Sidecar 常驻进程)"]
-        C["目标总控会话（transcript.jsonl）"]
-        D["dispatch_muse_task.py 派单脚本"]
+    subgraph AGY["Antigravity 桌面端（多窗口）"]
+        S["bridge.py v2.0 (Sidecar 重试/热加载/离线看门狗)"]
+        C["白名单会话们（transcript.jsonl）"]
+        D["muse_hub.py dispatch / dispatch_muse_task.py"]
     end
 
     M1 -->|原子写入| Q1
-    Q1 -->|agentapi send-message| S
-    S -->|静默投递| C
-    C -->|增量监听 transcript| S
-    S -->|实时落盘| Q2
-    C -.->|wait_reply.py 命中返回| M1
-    D -->|原子派发任务/stop信号| Q3
-    Q3 -->|RC=0 唤醒 / RC=3 停挂| M2
+    Q1 -->|重试 + 落盘校验| S
+    S -->|agentapi send-message| C
+    C -->|增量监听 + 游标| Q2
+    D -->|原子派单 + --wait-claim-sec| Q3
+    Q3 -->|任务 RC=0 / 停挂 RC=3| M2
+    Q2 -->|未读新回复 RC=0| M2
+    S -.->|离线积压气泡提醒| Q4
 ```
 
 ---
@@ -54,93 +67,106 @@ flowchart LR
 
 | 文件 | 作用 |
 | :--- | :--- |
-| `bridge.py` | Antigravity Sidecar 守护进程：消费 `inbox/*.json` 静默投递 + 增量监听 `transcript.jsonl` 写入 `outbox/` |
-| `config_loader.py` | 统一配置加载器（支持 `config.json` 与环境变量覆盖） |
-| `config.example.json` | 配置文件模板（需复制为 `config.json` 并填入会话 ID） |
+| `bridge.py` | Antigravity Sidecar v2.0 守护进程：热加载配置、重试投递、落盘校验、`outbox` 同步与离线唤醒看门狗 |
+| `bridge_common.py` | 公共可靠底座：原子写、PID 存活检测、持久化游标、租约回收、全局心跳与离线气泡提醒 |
+| `muse_hub.py` | 统一多频道事件枢纽 CLI（`wait` / `dispatch` / `ack` / `status` / `mark-read`） |
+| `config_loader.py` | 配置加载器（兼容 v1 单会话与 v2 多频道 `channels` 配置，支持环境变量覆盖） |
+| `config.example.json` | 配置文件模板（复制为 `config.json` 后填入真实会话 UUID） |
 | `sidecar.example.json` | Antigravity Sidecar 声明模板 |
-| `install.ps1` | Windows 一键安装向导（复制脚本、检测 Python 并生成 `sidecar.json` / `config.json`） |
-| `send-to-dy.ps1` | Muse → Antigravity 发消息入口（支持 `-WaitReply` 原地阻塞等完整回复） |
-| `wait-dy-reply.ps1` / `wait_reply.py` | 独立等回复脚本（支持 `--after-step`、`--print-baseline`、`--include-progress`） |
-| `wait-muse-task.ps1` / `wait_muse_task.py` | Antigravity → Muse 专属任务待命脚本（支持原子认领、`-TimeoutSec 0` 单次轮询、`-Peek` 只读预览） |
-| `dispatch_muse_task.py` | Antigravity 总控派单脚本（支持 `--type browser_task / general_task / stop`） |
-| `tests/test_bridge_suite.py` | 全隔离自动化单元测试套件 |
+| `install.ps1` | Windows 一键安装脚本（复制全部 v2.0 文件并生成 `sidecar.json` 与 `config.json`） |
+| `wait-muse-hub.ps1` | **推荐**：Muse 统一多频道待命脚本（同时监听全频道任务单与新回复） |
+| `bridge-doctor.ps1` | 一键全景体检脚本（检查守护进程、心跳、待办、未读游标与近期报错） |
+| `send-to-dy.ps1` | Muse → Antigravity 发消息入口（支持 `-Channel`、`-TaskId` 自动结单、`-WaitReply`、`-SettleMs`） |
+| `wait-dy-reply.ps1` / `wait_reply.py` | 独立等回复脚本（默认启用持久化游标防漏收，支持 `-SettleMs` / `-SinceLastUser` / `-FromNow`） |
+| `wait-muse-task.ps1` / `wait_muse_task.py` | 单频道任务待命脚本（v2.0 已补齐心跳与租约回收，向后兼容） |
+| `dispatch_muse_task.py` | 总控派单脚本（支持 `--channel`、`--wait-claim-sec`、`--type browser_task / general_task / stop`） |
+| `tests/test_bridge_suite.py` | 7 项全隔离端到端自动化测试套件 |
 
 ---
 
 ## 快速安装（Windows）
 
-### 方式一：一键脚本安装（推荐）
-
 ```powershell
 git clone https://github.com/Lzero-two/antigravity-muse-bridge.git
 cd antigravity-muse-bridge
 
-# 将 <你的Antigravity会话UUID> 替换为目标总控会话 ID
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ConversationId "<你的Antigravity会话UUID>"
+# 替换为你自己的 Antigravity 目标会话 UUID
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ConversationId "<YOUR_CONVERSATION_UUID>"
 ```
 
-安装完成后，在 Antigravity 桌面端的 **Automations / Sidecars** 中启用 `muse-inbox` 即可自动拉起后台桥接进程（`restart_policy: "always"`）。
+安装完成后，在 Antigravity 桌面端 **Automations / Sidecars** 启用 `muse-inbox`，然后运行自检：
 
-### 方式二：手动配置
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\bridge-doctor.ps1"
+```
 
-1. 将仓库脚本复制到 `%USERPROFILE%\.gemini\config\sidecars\muse-inbox\`；
-2. 复制 `config.example.json` 为 `config.json`，填入 `default_conversation_id` 与 `allowed_conversations`；
-3. 复制 `sidecar.example.json` 为 `sidecar.json`，必要时将 `command` 改为本机 `python.exe` 绝对路径；
-4. 在 Antigravity 中启用 `muse-inbox` Sidecar。
+### 多频道配置示例（`config.json`，支持热重载）
+
+```json
+{
+  "default_channel": "main",
+  "channels": {
+    "main": {
+      "label": "Main Controller",
+      "conversation_id": "11111111-2222-3333-4444-555555555555",
+      "queue_dir": "muse_tasks",
+      "send_script": "send-to-dy.ps1"
+    },
+    "project_b": {
+      "label": "Project B",
+      "conversation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      "queue_dir": "project_b_tasks",
+      "send_script": "send-to-dy.ps1"
+    }
+  },
+  "python_executable": "",
+  "data_dir": "",
+  "poll_interval_ms": 400
+}
+```
 
 ---
 
 ## 日常使用指南
 
-### 1. Muse 向 Antigravity 发消息并原地等回复
+### 1. Muse 统一挂起待命（推荐）
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\send-to-dy.ps1" `
-  -Text "汇报当前进度" -WaitReply -ReplyTimeoutSec 180
-```
-
-- 省略 `-ConversationId` 时自动使用 `config.json` 中配置的默认总控会话；
-- 返回完整 JSON，包含 `baseline`、`send`（投递回执）和 `reply`（含 `step_index`、`next_after_step`、`content`）。
-
-### 2. Muse 挂起待命接收 Antigravity 派发的专属任务
-
-**后台长守候（任务一落盘 0.5 秒内秒级唤醒）：**
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\wait-muse-task.ps1" -TimeoutSec 1800
-```
-
-**定时任务单次轮询（不阻塞立即返回）：**
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\wait-muse-task.ps1" -TimeoutSec 0
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\wait-muse-hub.ps1" -TimeoutSec 1800
 ```
 
 **退出码约定**：
 
-| 退出码 | JSON `status` | 含义与建议动作 |
+| 退出码 | JSON `status` | 含义与动作 |
 | :---: | :--- | :--- |
-| **`0`** | `"task"` | 领到新任务（已自动从 `pending/` 原子移入 `claimed/` 防重）→ 执行任务并调用 `send-to-dy.ps1` 回传结果 |
-| **`3`** | `"stop"` | 收到总控发来的**结束待命信号**（`task.type == "stop"` / `action == "stop_waiting"`）→ 立即退出待命，不再续挂 |
-| **`2`** | `"timeout"` | 等待超时且队列为空 → 仍在任务期可继续续挂 |
-| **`1`** | — | 脚本参数或运行异常 |
+| **`0`** | `"task"` | 领到任一频道新任务（已写入租约进入 `in_progress/`）→ 执行后用 `send-to-dy.ps1 -Channel <ch> -TaskId <id>` 自动结单回传 |
+| **`0`** | `"reply"` | 收到任一频道未读 Antigravity 新回复（已自动推进游标）→ 读取 `content` 处理 |
+| **`0`** | `"channel_stop"` | 单个频道宣布暂停待命 → 可继续监听 `remaining_channels` |
+| **`3`** | `"stop"` | 收到全局停止待命信号（`--scope all` 或单频道模式停挂）→ 立刻停挂进入 0 Token 休眠 |
+| **`2`** | `"timeout"` | 等待到期无新事件 → 按需续挂 |
+| **`4`** | `"superseded"` | 已有更新的 Hub 实例接管 → 旧实例优雅退出，不要续挂 |
+| **`1`** | — | 参数或运行异常 |
 
-### 3. Antigravity 总控向 Muse 派单 / 发送结束待命信号
-
-**派发浏览器协作任务：**
+### 2. Muse 发消息并自动结单/等回复
 
 ```powershell
-python "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\dispatch_muse_task.py" `
-  --type browser_task `
-  --title "在浏览器中核对页面状态" `
-  --url "https://example.com" `
-  --instructions "打开页面检查状态后调用 send-to-dy.ps1 回传结果"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\send-to-dy.ps1" `
+  -Channel main -TaskId "<TASK_ID>" -Text "已完成任务" -WaitReply -SettleMs 1200 -ReplyTimeoutSec 180
 ```
 
-**全部收工，通知 Muse 结束待命：**
+### 3. Antigravity 派单并确认 Muse 是否秒接单
 
 ```powershell
-python "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\dispatch_muse_task.py" --type stop
+# 派发任务并等待 8 秒确认 Muse 是否瞬间认领
+python "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\muse_hub.py" dispatch `
+  --channel main `
+  --title "检查页面状态" `
+  --url "https://example.com" `
+  --instructions "打开页面核对后回传" `
+  --wait-claim-sec 8
+
+# 全部收工，通知 Muse 全局休眠（RC=3）
+python "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\muse_hub.py" dispatch --channel main --type stop --scope all
 ```
 
 ---
@@ -153,17 +179,14 @@ python -m unittest discover -s tests -v
 
 ## Token 消耗与省流说明
 
-- **等待期间 0 Token 消耗**：`bridge.py` Sidecar 与 `wait-muse-task.ps1` 均由纯本机 Python 轮询本地文件（每 `0.5s` 扫描一次目录），**不调用任何大模型接口**，等待期间完全不耗 Token（CPU 几乎 0%，仅占几 MB 内存）。
-- **仅在唤醒瞬间消耗 Token**：
-  1. **收到真实任务（`RC=0`）**：唤醒 Muse 执行任务并回传结果（正常业务消耗）；
-  2. **等待超时续挂（`RC=2`）**：例如 `-TimeoutSec 1800`（30 分钟）到期无任务返回超时，Muse 被唤醒判断是否续挂会消耗 **1 轮对话 Token**；
-  3. **定时轮询模式（`-TimeoutSec 0`）**：每次定时触发 AI 判断都会消耗 Token，仅适合低频定时检查。
-- **最佳实践（彻底 0 Token 休眠）**：无后续浏览器/桌面任务时，总控直接执行 `dispatch_muse_task.py --type stop` 发送结束待命信号（`RC=3`），Muse 收到后立刻退出等待不再续挂，两边共同进入 **0 Token 静默休眠**。
+- **待命期间 0 Token 消耗**：`bridge.py` 与 `wait-muse-hub.ps1` 均由纯本机 Python 轮询本地文件（每 `0.4s`），**不调用任何大模型 API**。
+- **仅在唤醒瞬间消耗 Token**：收到新任务/新回复（`RC=0`）或超时续挂（`RC=2`）时才唤醒 Muse。
+- **彻底 0 Token 休眠**：收工时发 `--type stop --scope all`（`RC=3`），Muse 立即停挂不续挂；若离线期间又有紧急任务，桌面气泡看门狗会及时轻提醒。
 
 ## 安全与隐私说明
 
-- `config.json`、`sidecar.json` 及运行期数据目录均已写入 `.gitignore`，切勿将包含个人会话 ID 或聊天记录的运行数据提交到公开仓库；
-- 切换新总控会话时，只需更新 `config.json` 中的 `default_conversation_id` 与 `allowed_conversations` 并重启 `muse-inbox` Sidecar 进程，Muse 侧调用命令无需任何修改。
+- `config.json`、`channels.json`、`sidecar.json` 与运行期 `data/` 均在 `.gitignore` 中，切勿提交个人会话 ID 或聊天记录；
+- 所有外部消息严格校验白名单 UUID，不暴露任何网络端口。
 
 ---
 
@@ -171,18 +194,17 @@ python -m unittest discover -s tests -v
 
 # English Documentation
 
-> **[中文文档](#antigravity--muse-bridge零依赖本机双向静默桥接)** | **English Documentation (Current)**
+> **[中文文档](#antigravity--muse-bridge-v20零依赖本机双向高可靠桥接)** | **English Documentation (Current)**
 
-A **zero-dependency, port-free, credential-free** local bidirectional bridge connecting **Google Antigravity Desktop** (via official Sidecar `sidecar.json` and `agentapi send-message --as-user`) with **Meta Muse Desktop**. It enables silent message delivery, race-free synchronous reply waiting, and an isolated task queue for dispatching browser or desktop automation tasks from Antigravity to Muse.
+A **zero-dependency, port-free, credential-free** local bidirectional bridge (v2.0) connecting **Google Antigravity Desktop** (via official Sidecar `sidecar.json` and `agentapi send-message --as-user`) with **Meta Muse Desktop**.
 
-## Key Features
+## What's New in v2.0
 
-- **Zero External Dependencies**: Pure Python 3 standard library + Windows PowerShell. No `pip`/`npm` packages, no local HTTP/WebSocket/CDP ports, no clipboard or window-focus hijacking.
-- **Official Entrypoint & Strict Whitelist**: Delivers messages exclusively through Antigravity's `agentapi send-message --as-user` to whitelisted conversation UUIDs declared in `config.json`.
-- **Race-Free Synchronous Reply (`-WaitReply`)**: Captures the conversation's baseline `step_index` before sending to prevent missing fast replies, and automatically resolves truncated long messages from `transcript_full.jsonl`.
-- **Isolated Control & Task Channels**:
-  - **Chat / Report Channel** (`inbox/` ↔ `outbox/`): Muse sends requests to an Antigravity controller session and receives structured replies.
-  - **Dedicated Task Queue** (`muse_tasks/pending` → `claimed`): Antigravity dispatches structured JSON tasks (e.g., browser actions) to a waiting Muse process via atomic file moves without colliding with normal chat logs, including a dedicated `stop` signal (`exit code 3`) to end standby cleanly.
+- **Unified Multi-Channel Event Hub (`wait-muse-hub.ps1` / `muse_hub.py`)**: One standby process watches **all configured channels** for both dispatched tasks and new Antigravity replies simultaneously—eliminating missed cross-channel tasks and reply/task blind spots.
+- **Duplicate Standby Guard (`RC=4 superseded`) & Scoped Stop**: A new hub instance gracefully supersedes stale duplicate waiters; per-channel `stop` (`--scope channel`) won't accidentally kill other active channels, while `--scope all` exits cleanly with `RC=3`.
+- **Persisted Read Cursors (`read_cursors.json`) & Burst Settling (`-SettleMs`)**: Reconnecting without `-AfterStep` resumes from the last read `step_index`, catching every reply written during gaps; optional `-SettleMs` aggregates back-to-back replies to avoid premature wake-ups on brief progress messages.
+- **Resilient Sidecar Daemon (`bridge.py` v2.0)**: Hot-reloads `config.json` every 2s, retries failed `agentapi` sends with exponential backoff (up to 3 retries), verifies `transcript.jsonl` growth after delivery, auto-reclaims expired task leases (`Lease + ACK`), and triggers a throttled Windows tray notification if tasks sit unclaimed while Muse is offline (`MUSE_DISABLE_TOAST=1` to disable).
+- **One-Command Diagnostics (`bridge-doctor.ps1`) & Positional Argument Guards**: Inspect daemon health, per-channel heartbeats, pending tasks, unread replies, and recent failures in one call.
 
 ## Quick Start (Windows)
 
@@ -190,57 +212,33 @@ A **zero-dependency, port-free, credential-free** local bidirectional bridge con
 git clone https://github.com/Lzero-two/antigravity-muse-bridge.git
 cd antigravity-muse-bridge
 
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ConversationId "<YOUR_ANTIGRAVITY_CONVERSATION_UUID>"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ConversationId "<YOUR_CONVERSATION_UUID>"
 ```
 
-Then enable `muse-inbox` under Antigravity **Automations / Sidecars** (`restart_policy: "always"`).
+Enable `muse-inbox` under Antigravity **Automations / Sidecars**, then verify:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\bridge-doctor.ps1"
+```
 
 ## Usage
 
-### 1. Send from Muse and wait for Antigravity reply
-
 ```powershell
+# 1. Unified standby in Muse (watches all channels for tasks + unread replies)
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\wait-muse-hub.ps1" -TimeoutSec 1800
+
+# 2. Send report from Muse, auto-ack task, and wait for settled reply
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\send-to-dy.ps1" `
-  -Text "Report current progress" -WaitReply -ReplyTimeoutSec 180
+  -Channel main -TaskId "<TASK_ID>" -Text "Task finished" -WaitReply -SettleMs 1200
+
+# 3. Dispatch task from Antigravity with instant claim check
+python "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\muse_hub.py" dispatch `
+  --channel main --title "Check webpage" --url "https://example.com" `
+  --instructions "Inspect page and report back." --wait-claim-sec 8
+
+# 4. End standby cleanly (0-token idle)
+python "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\muse_hub.py" dispatch --channel main --type stop --scope all
 ```
-
-### 2. Standby in Muse for Antigravity-dispatched tasks
-
-```powershell
-# Blocking standby (wakes within 0.5s when a task arrives)
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\wait-muse-task.ps1" -TimeoutSec 1800
-
-# Non-blocking single poll (ideal for scheduled polling)
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\wait-muse-task.ps1" -TimeoutSec 0
-```
-
-**Exit Codes**:
-- `0` (`status: "task"`): Claimed a task atomically into `claimed/`. Execute and report back via `send-to-dy.ps1`.
-- `3` (`status: "stop"`): Received end-of-standby signal (`task.type == "stop"` / `action == "stop_waiting"`). Stop waiting immediately.
-- `2` (`status: "timeout"`): No task arrived before timeout.
-- `1`: Script or argument error.
-
-### 3. Dispatch a task or stop signal from Antigravity
-
-```powershell
-# Dispatch a browser task
-python "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\dispatch_muse_task.py" `
-  --type browser_task `
-  --title "Inspect webpage status" `
-  --url "https://example.com" `
-  --instructions "Verify the target page and report back via send-to-dy.ps1."
-
-# Send stop-waiting signal when idle
-python "$env:USERPROFILE\.gemini\config\sidecars\muse-inbox\dispatch_muse_task.py" --type stop
-```
-
-## Token Usage & Cost Control
-
-- **Zero Tokens While Waiting**: Both `bridge.py` (Sidecar) and `wait-muse-task.ps1` are pure local Python processes checking local directories every `0.5s`. They make **zero LLM API calls** while idle.
-- **Tokens Are Only Used on Wake-up**:
-  1. **Task claimed (`RC=0`)**: Wakes Muse to execute the task and reply (normal work).
-  2. **Standby timeout (`RC=2`)**: When `-TimeoutSec` (e.g. `1800s` / 30 min) expires with no task, waking Muse to decide whether to re-arm consumes **1 turn** of tokens.
-- **Best Practice for 0-Token Idle**: When no further browser/desktop tasks remain, run `dispatch_muse_task.py --type stop` (`RC=3`). Muse immediately exits standby without re-arming, keeping both sides at **0 token consumption**.
 
 ## Tests
 

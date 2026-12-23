@@ -1,9 +1,14 @@
-﻿param(
+﻿[CmdletBinding(PositionalBinding = $false)]
+param(
   [string]$ConversationId = "",
   [int]$AfterStep = -1,
   [int]$TimeoutSec = 300,
-  [int]$PollMs = 500,
-  [switch]$IncludeProgress
+  [int]$PollMs = 400,
+  [int]$SettleMs = 0,
+  [switch]$IncludeProgress,
+  [switch]$FromNow,
+  [switch]$SinceLastUser,
+  [switch]$NoMarkRead
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,16 +33,20 @@ function Resolve-PythonExe {
 }
 
 $pythonExe = Resolve-PythonExe
-$waitPy    = Join-Path $scriptDir "wait_reply.py"
+$waitPy = Join-Path $scriptDir "wait_reply.py"
 
 $pyArgs = @(
   "-u", $waitPy,
   "--after-step", "$AfterStep",
   "--timeout-sec", "$TimeoutSec",
-  "--poll-ms", "$PollMs"
+  "--poll-ms", "$PollMs",
+  "--settle-ms", "$SettleMs"
 )
-if ($ConversationId) { $pyArgs += @("--conversation-id", $ConversationId) }
+if ($ConversationId)  { $pyArgs += @("--conversation-id", $ConversationId) }
 if ($IncludeProgress) { $pyArgs += "--include-progress" }
+if ($FromNow)         { $pyArgs += "--from-now" }
+if ($SinceLastUser)   { $pyArgs += "--since-last-user" }
+if ($NoMarkRead)      { $pyArgs += "--no-mark-read" }
 
 & $pythonExe @pyArgs
 exit $LASTEXITCODE

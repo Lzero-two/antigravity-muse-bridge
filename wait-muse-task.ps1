@@ -1,6 +1,8 @@
-﻿param(
+﻿[CmdletBinding(PositionalBinding = $false)]
+param(
+  [string]$Channel = "",
   [int]$TimeoutSec = 1800,
-  [int]$PollMs = 500,
+  [int]$PollMs = 400,
   [switch]$Peek
 )
 
@@ -26,14 +28,15 @@ function Resolve-PythonExe {
 }
 
 $pythonExe = Resolve-PythonExe
-$waitPy    = Join-Path $scriptDir "wait_muse_task.py"
+$waitPy = Join-Path $scriptDir "wait_muse_task.py"
 
 $pyArgs = @(
   "-u", $waitPy,
   "--timeout-sec", "$TimeoutSec",
   "--poll-ms", "$PollMs"
 )
-if ($Peek) { $pyArgs += "--peek" }
+if ($Channel) { $pyArgs += @("--channel", $Channel) }
+if ($Peek)    { $pyArgs += "--peek" }
 
 & $pythonExe @pyArgs
 exit $LASTEXITCODE
